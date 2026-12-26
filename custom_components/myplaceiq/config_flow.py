@@ -9,7 +9,10 @@ from .const import (
     CONF_PORT,
     CONF_CLIENT_ID,
     CONF_CLIENT_SECRET,
-    CONF_POLL_INTERVAL
+    CONF_LISTENER_CLIENT_ID,
+    CONF_LISTENER_CLIENT_SECRET,
+    CONF_POLL_INTERVAL,
+    CONF_RAW_LOG,
 )
 
 logger = logging.getLogger(__name__)
@@ -20,6 +23,8 @@ CONFIG_SCHEMA = vol.Schema({
         vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
     vol.Required(CONF_CLIENT_ID): str,
     vol.Required(CONF_CLIENT_SECRET): str,
+    vol.Required(CONF_LISTENER_CLIENT_ID): str,
+    vol.Required(CONF_LISTENER_CLIENT_SECRET): str,
     vol.Optional(CONF_POLL_INTERVAL, default=30):
         vol.All(vol.Coerce(int), vol.Range(min=3, max=300)),
 })
@@ -39,6 +44,8 @@ class MyPlaceIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 port = user_input[CONF_PORT]
                 client_id = user_input[CONF_CLIENT_ID]
                 client_secret = user_input[CONF_CLIENT_SECRET]
+                listener_client_id = user_input[CONF_LISTENER_CLIENT_ID]
+                listener_client_secret = user_input[CONF_LISTENER_CLIENT_SECRET]
                 poll_interval = user_input.get(CONF_POLL_INTERVAL, 30)
 
                 await self.async_set_unique_id(f"{DOMAIN}_{client_id}")
@@ -52,6 +59,8 @@ class MyPlaceIQConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_PORT: port,
                         CONF_CLIENT_ID: client_id,
                         CONF_CLIENT_SECRET: client_secret,
+                        CONF_LISTENER_CLIENT_ID: listener_client_id,
+                        CONF_LISTENER_CLIENT_SECRET: listener_client_secret,
                     },
                     options={
                         CONF_POLL_INTERVAL: poll_interval,
@@ -92,8 +101,12 @@ class MyPlaceIQOptionsFlow(config_entries.OptionsFlow):
                 port = user_input[CONF_PORT]
                 client_id = user_input[CONF_CLIENT_ID]
                 client_secret = user_input[CONF_CLIENT_SECRET]
+                listener_client_id = user_input[CONF_LISTENER_CLIENT_ID]
+                listener_client_secret = user_input[CONF_LISTENER_CLIENT_SECRET]
                 poll_interval = user_input.get(CONF_POLL_INTERVAL,
                     config_entry.options.get(CONF_POLL_INTERVAL, 30))
+                raw_log = bool(user_input.get(CONF_RAW_LOG,
+                    config_entry.options.get(CONF_RAW_LOG, False)))
 
                 # Validate inputs
                 if not isinstance(poll_interval, int) or poll_interval < 3 or poll_interval > 300:
@@ -114,9 +127,12 @@ class MyPlaceIQOptionsFlow(config_entries.OptionsFlow):
                             CONF_PORT: port,
                             CONF_CLIENT_ID: client_id,
                             CONF_CLIENT_SECRET: client_secret,
+                            CONF_LISTENER_CLIENT_ID: listener_client_id,
+                            CONF_LISTENER_CLIENT_SECRET: listener_client_secret,
                         },
                         options={
                             CONF_POLL_INTERVAL: poll_interval,
+                            CONF_RAW_LOG: raw_log,
                             "_skip_reload": True,
                         },
                     )
@@ -132,6 +148,7 @@ class MyPlaceIQOptionsFlow(config_entries.OptionsFlow):
                         config_entry,
                         options={
                             CONF_POLL_INTERVAL: poll_interval,
+                            CONF_RAW_LOG: raw_log,
                             "_skip_reload": False,
                         },
                     )
@@ -146,7 +163,10 @@ class MyPlaceIQOptionsFlow(config_entries.OptionsFlow):
         current_port = config_entry.data.get(CONF_PORT, 8086)
         current_client_id = config_entry.data.get(CONF_CLIENT_ID, "")
         current_client_secret = config_entry.data.get(CONF_CLIENT_SECRET, "")
+        current_listener_client_id = config_entry.data.get(CONF_LISTENER_CLIENT_ID, "")
+        current_listener_client_secret = config_entry.data.get(CONF_LISTENER_CLIENT_SECRET, "")
         current_poll_interval = config_entry.options.get(CONF_POLL_INTERVAL, 30)
+        current_raw_log = config_entry.options.get(CONF_RAW_LOG, False)
 
         logger.debug("Showing options form with current poll_interval: %s", current_poll_interval)
         return self.async_show_form(
@@ -157,8 +177,12 @@ class MyPlaceIQOptionsFlow(config_entries.OptionsFlow):
                     vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
                 vol.Required(CONF_CLIENT_ID, default=current_client_id): str,
                 vol.Required(CONF_CLIENT_SECRET, default=current_client_secret): str,
+                vol.Required(CONF_LISTENER_CLIENT_ID, default=current_listener_client_id): str,
+                vol.Required(
+                    CONF_LISTENER_CLIENT_SECRET, default=current_listener_client_secret): str,
                 vol.Optional(CONF_POLL_INTERVAL, default=current_poll_interval):
                     vol.All(vol.Coerce(int), vol.Range(min=3, max=300)),
+                vol.Optional(CONF_RAW_LOG, default=current_raw_log): bool,
             }),
             errors=errors,
         )

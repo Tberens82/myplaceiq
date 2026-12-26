@@ -15,6 +15,8 @@ class MyPlaceIQ:
         self._url = f"ws://{host}:{port}/ws"
         self._client_id = client_id
         self._client_secret = client_secret
+        # Optional RawMessageLog (rawlog.py); set by __init__ when the option is on.
+        self.raw_log = None
         logger.debug("Initialized MyPlaceIQ with URL: %s", self._url)
 
     async def send_command(self, command: dict, await_response: bool = False) -> dict:
@@ -33,11 +35,16 @@ class MyPlaceIQ:
                     attempt, max_retries, self._url)
                 async with session.ws_connect(self._url, headers=headers, timeout=5) as ws:
                     await ws.send_json(message)
+                    src = "poll" if await_response else "command"
+                    if self.raw_log is not None and attempt == 1:
+                        self.raw_log.record(src, "out", message)
                     logger.debug("Attempt %d/%d: Command sent successfully", attempt, max_retries)
                     if not await_response:
                         return {"status": "sent"}
                     # Await response for GetFullDataEvent
                     response = await ws.receive_json(timeout=10)
+                    if self.raw_log is not None:
+                        self.raw_log.record("poll", "in", response)
                     logger.debug("Attempt %d/%d: Received response: %s",
                         attempt, max_retries, response)
                     return response

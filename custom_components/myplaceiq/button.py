@@ -5,6 +5,7 @@ from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN
+from .base import MyPlaceIQEntity, slug, aircon_via
 
 logger = logging.getLogger(__name__)
 
@@ -92,13 +93,15 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             )
         ])
 
-    # Zone Buttons
+    # Zone Buttons (Toggle and Priority)
     for aircon_id, aircon_data in aircons.items():
         for zone_id in aircon_data.get("zoneOrder", []):
             zone_data = zones.get(zone_id)
-            if (zone_data and
-                zone_data.get("isVisible", False) and
-                zone_data.get("isClickable", False)):
+            if not zone_data or not zone_data.get("isVisible", False):
+                continue
+
+            # Toggle button (only for clickable zones)
+            if zone_data.get("isClickable", False):
                 entities.append(
                     MyPlaceIQButton(
                         coordinator=coordinator,
@@ -113,6 +116,36 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                         aircon_id=aircon_id
                     )
                 )
+
+            # Priority toggle button for any zone that can be a priority zone, i.e.
+            # has a temperature sensor. (isPriorityZoneAllowed is false on every zone
+            # while QTemp is on, so keying on it orphaned these after a restart.)
+            if _priority_capable(body, zone_id, zone_data):
+                entities.append(
+                    MyPlaceIQButton(
+                        coordinator=coordinator,
+                        config_entry=config_entry,
+                        myplaceiq=myplaceiq,
+                        entity_id=zone_id,
+                        entity_data=zone_data,
+                        action="toggle_priority",
+                        command_type="SetPriorityZone",
+                        command_params=None,
+                        is_zone=True,
+                        aircon_id=aircon_id
+                    )
+                )
+
+    # IQe skip / resume for today (verified 2026-11-08), only where the hub has IQe.
+    for aircon_id, aircon_data in aircons.items():
+        if isinstance(aircon_data, dict) and "smartAirInfo" in aircon_data:
+            entities.append(MyPlaceIQIqeTodayButton(coordinator, config_entry, myplaceiq, aircon_id, aircon_data, skip=True))
+            entities.append(MyPlaceIQIqeTodayButton(coordinator, config_entry, myplaceiq, aircon_id, aircon_data, skip=False))
+
+    # One button per hub Action (actionSummaries): runs it with RunActionEvent.
+    for action_id, action in (body.get("actionSummaries") or {}).items():
+        if isinstance(action, dict):
+            entities.append(MyPlaceIQActionButton(coordinator, config_entry, myplaceiq, action_id, action))
 
     if entities:
         async_add_entities(entities)
@@ -139,11 +172,17 @@ class MyPlaceIQButton(ButtonEntity):
         self._name = entity_data.get("name", f"{'Zone' if is_zone else 'Aircon'}")
         self._attr_unique_id = f"{config_entry.entry_id}_{'zone' if is_zone else 'aircon'}_{entity_id}_{action}" # pylint: disable=line-too-long
         self._attr_name = f"{self._name}_{action}".replace(" ", "_").lower()
-        self._attr_icon = (
-            "mdi:toggle-switch" if is_zone or action == "toggle" else
-            "mdi:thermostat"
-        )
+        self._attr_icon = self._resolve_icon(action, is_zone)
         self._attr_entity_category = EntityCategory.CONFIG
+
+    @staticmethod
+    def _resolve_icon(action, is_zone):
+        """Return an appropriate icon for the button action."""
+        if action == "toggle_priority":
+            return "mdi:star-circle"
+        if is_zone or action == "toggle":
+            return "mdi:toggle-switch"
+        return "mdi:thermostat"
 
     def _perform_optimistic_update(self, body, attribute, new_value):
         """Perform an optimistic update to coordinator.data and refresh the appropriate sensor."""
@@ -166,6 +205,20 @@ class MyPlaceIQButton(ButtonEntity):
             logger.warning(
                 "Could not perform optimistic update for %s %s %s: not found in data",
                     entity_type[:-1], self._entity_id, attribute)
+
+    def _perform_priority_optimistic_update(self, body, new_priority_state):
+        """Optimistically toggle isPriorityZone for this zone only."""
+        zones = body.get("zones", {})
+        zone = zones.get(self._entity_id, {})
+        zone["isPriorityZone"] = new_priority_state
+        zone["isPriorityZoneActive"] = new_priority_state
+        zones[self._entity_id] = zone
+        body["zones"] = zones
+        self.coordinator.data = {"body": json.dumps(body)}
+        logger.debug(
+            "Optimistically set isPriorityZone=%s for zone %s on aircon %s",
+            new_priority_state, self._entity_id, self._aircon_id
+        )
 
     async def async_press(self):
         """Handle button press for AC or zone commands."""
@@ -190,10 +243,10 @@ class MyPlaceIQButton(ButtonEntity):
                         }
                     ]
                 }
-                # Perform optimistic update
                 self._perform_optimistic_update(body, "isOn", new_state)
                 logger.debug("Sent toggle command for aircon %s to isOn=%s",
                             self._entity_id, new_state)
+
             elif self._command_type == "SetZoneOpenClose" and self._action == "toggle":
                 # Zone toggle: dynamically determine isOpen
                 zone = body.get("zones", {}).get(self._entity_id, {})
@@ -208,10 +261,28 @@ class MyPlaceIQButton(ButtonEntity):
                         }
                     ]
                 }
-                # Perform optimistic update
                 self._perform_optimistic_update(body, "isOn", new_state)
                 logger.debug("Sent toggle command for zone %s to isOpen=%s",
                             self._entity_id, new_state)
+
+            elif self._command_type == "SetPriorityZone" and self._action == "toggle_priority":
+                # Priority toggle: read current isPriorityZone and flip it
+                zone = body.get("zones", {}).get(self._entity_id, {})
+                current_priority = zone.get("isPriorityZone", False)
+                new_priority = not current_priority
+                command = {
+                    "commands": [
+                        {
+                            "__type": self._command_type,
+                            "zoneId": self._entity_id,
+                            "priorityEnabled": new_priority
+                        }
+                    ]
+                }
+                self._perform_priority_optimistic_update(body, new_priority)
+                logger.debug("Sent SetPriorityZone command for zone %s to priorityEnabled=%s",
+                            self._entity_id, new_priority)
+
             else:
                 # Mode commands: use predefined command_params
                 command = {
@@ -223,7 +294,6 @@ class MyPlaceIQButton(ButtonEntity):
                         }
                     ]
                 }
-                # Optimistic update for mode changes
                 if self._command_type == "SetAirconMode":
                     self._perform_optimistic_update(body, "mode", self._command_params["mode"])
                 logger.debug("Sent %s command for aircon %s: %s",
@@ -248,5 +318,112 @@ class MyPlaceIQButton(ButtonEntity):
             "model": "Zone" if self._is_zone else "Aircon"
         }
         if self._is_zone:
-            device_info["via_device"] = (DOMAIN, f"{self._config_entry.entry_id}_aircon_{self._aircon_id}") # pylint: disable=line-too-long
+            device_info.update(aircon_via(self._config_entry.entry_id, self._aircon_id))
         return device_info
+
+
+def _priority_capable(body, zone_id, zone_data):
+    """True if the zone can ever be a priority zone (has a temperature sensor)."""
+    if zone_data.get("isPriorityZoneAllowed") or zone_data.get("zoneType") in ("priority", "qTemp"):
+        return True
+    return any(isinstance(s, dict) and s.get("zoneId") == zone_id
+               for s in (body.get("temperatureSensors") or {}).values())
+
+
+class MyPlaceIQActionButton(MyPlaceIQEntity, ButtonEntity):
+    """Run a MyPlaceIQ Action (MyGoodbye, MyWelcome or a custom one).
+
+    Verified 2026-11-07: {"__type": "RunActionEvent", "id": <actionSummaries id>} runs the
+    action exactly like the app's play button (tested on an appButton action).
+    """
+
+    _attr_icon = "mdi:play-circle-outline"
+
+    def __init__(self, coordinator, config_entry, myplaceiq, action_id, action):
+        super().__init__(coordinator, config_entry, myplaceiq)
+        self._action_id = action_id
+        name = action.get("name") or action_id
+        self._attr_name = f"Action {name}"
+        self._attr_unique_id = f"{config_entry.entry_id}_action_{action_id}"
+        self.entity_id = f"button.myplaceiq_action_{slug(name)}"
+
+    def _action(self):
+        return (self._body().get("actionSummaries") or {}).get(self._action_id) or {}
+
+    @property
+    def available(self):
+        return super().available and bool(self._action())
+
+    @property
+    def device_info(self):
+        return self._hub_device()
+
+    @property
+    def extra_state_attributes(self):
+        act = self._action()
+        return {
+            "action_id": self._action_id,
+            "action_type": act.get("actionType"),
+            "enabled_in_hub": act.get("isEnabled"),
+            "error_text": act.get("errorText") or [],
+        }
+
+    async def async_press(self):
+        await self._send([{"__type": "RunActionEvent", "id": self._action_id}])
+
+
+class MyPlaceIQIqeTodayButton(MyPlaceIQEntity, ButtonEntity):
+    """Skip today's IQe run, or turn it back on for today (like the app's IQe notch).
+
+    Verified 2026-11-08:
+      UserStoppedSmartAirRun {airconId, userStoppedSmartAirRunEpochUtc: <now ms>}
+        -> smartAirInfo: plannedAction none, window 0, runStatus "stoppedByUser"
+      UserEnabledSmartAirRun {airconId}
+        -> smartAirInfo restored (plannedAction, window, power source, "scheduled")
+    Only offered when the app would offer it: skip while a run is planned, resume after a skip.
+    """
+
+    def __init__(self, coordinator, config_entry, myplaceiq, aircon_id, aircon, skip):
+        super().__init__(coordinator, config_entry, myplaceiq)
+        self._aircon_id = aircon_id
+        self._name = aircon.get("name", "Aircon")
+        self._skip = skip
+        key = "iqe_skip_today" if skip else "iqe_resume_today"
+        self._attr_name = "IQe skip today" if skip else "IQe resume today"
+        self._attr_icon = "mdi:solar-power-variant-outline" if skip else "mdi:solar-power-variant"
+        self._attr_unique_id = f"{config_entry.entry_id}_aircon_{aircon_id}_{key}"
+        self.entity_id = f"button.hallyway_aircon_{key}"
+
+    @property
+    def device_info(self):
+        return self._aircon_device(self._aircon_id, self._name)
+
+    def _info(self):
+        return self._aircon(self._aircon_id).get("smartAirInfo") or {}
+
+    def _allowed(self):
+        info = self._info()
+        if self._skip:
+            return (info.get("smartAirPlannedAction") or "none") != "none" and \
+                info.get("smartAirRunStatus") != "stoppedByUser"
+        return info.get("smartAirRunStatus") == "stoppedByUser"
+
+    @property
+    def extra_state_attributes(self):
+        info = self._info()
+        return {"allowed_now": self._allowed(), "run_status": info.get("smartAirRunStatus"),
+                "planned_action": info.get("smartAirPlannedAction")}
+
+    async def async_press(self):
+        import time  # pylint: disable=import-outside-toplevel
+        if not self._allowed():
+            raise HomeAssistantError(
+                "Nothing to skip: IQe has no run planned today" if self._skip
+                else "IQe hasn't been skipped today")
+        aid = self._aircon_id
+        if self._skip:
+            cmd = {"__type": "UserStoppedSmartAirRun", "airconId": aid,
+                   "userStoppedSmartAirRunEpochUtc": int(time.time() * 1000)}
+        else:
+            cmd = {"__type": "UserEnabledSmartAirRun", "airconId": aid}
+        await self._send([cmd])
